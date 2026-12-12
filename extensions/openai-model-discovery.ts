@@ -342,55 +342,96 @@ function extractRecordId(record: unknown): string {
 	);
 }
 
+type ModelFilters = { include?: readonly RegExp[]; exclude?: readonly RegExp[] };
+
+type ModelMetadata = Pick<ProviderModelDefinition, "id"> &
+	Partial<Omit<ProviderModelDefinition, "id" | "api" | "baseUrl">> &
+	{ maxContextWindow?: number };
+type ModelSnapshot = { metadata: ModelMetadata; pricing?: PricingEntry };
+// Keep provider and pricing data separate from the values handed to Pi.
+const modelSnapshots = new WeakMap<ProviderModelDefinition, ModelSnapshot>();
+
+function readModelMetadata(record: unknown): ModelMetadata {
+	const model = asObject(record);
+	const id = extractRecordId(model);
+	const capabilities = asObject(model?.capabilities);
+	const name = firstString(model?.name, model?.display_name, model?.displayName);
+	const input = explicitInputFromModel(model, capabilities);
+	const cost = parseEndpointCost(asObject(model?.cost));
+	const compat = asObject(model?.compat);
+	const levels =
+		model?.supported_reasoning_levels ??
+		model?.reasoning_levels ??
+		capabilities?.supported_reasoning_levels;
+	const explicitThinkingMap = parseExplicitThinkingLevelMap(model?.thinkingLevelMap);
+	const thinkingLevelMap = explicitThinkingMap ?? thinkingLevelMapFromLevels(levels);
+	const reasoning =
+		firstBoolean(model?.reasoning, model?.supports_reasoning, capabilities?.reasoning) ??
+		(explicitThinkingMap ? true : reasoningFromLevels(levels));
+	const contextWindow = positiveNumber(
+		model?.contextWindow,
+		model?.context_window,
+		model?.context_length,
+		model?.max_model_len,
+		capabilities?.contextWindow,
+		capabilities?.context_window,
+		capabilities?.contextLength,
+		capabilities?.context_length,
+	);
+	const maxContextWindow = positiveNumber(model?.maxContextWindow, model?.max_context_window);
+	const maxTokens = positiveNumber(
+		model?.maxTokens,
+		model?.max_output_tokens,
+		model?.max_completion_tokens,
+		model?.max_tokens,
+		model?.max_output,
+		capabilities?.maxOutput,
+		capabilities?.max_output,
+		capabilities?.maxTokens,
+		capabilities?.max_tokens,
+	);
+
+	return {
+		id,
+		...(name !== undefined ? { name } : {}),
+		...(contextWindow !== undefined ? { contextWindow } : {}),
+		...(maxContextWindow !== undefined ? { maxContextWindow } : {}),
+		...(maxTokens !== undefined ? { maxTokens } : {}),
+		...(input !== undefined ? { input } : {}),
+		...(reasoning !== undefined ? { reasoning } : {}),
+		...(thinkingLevelMap !== undefined ? { thinkingLevelMap } : {}),
+		...(cost !== undefined ? { cost } : {}),
+		...(compat !== undefined ? { compat } : {}),
+	};
+}
+
 export function mapModelRecord(
 	record: unknown,
 	provider: DynamicProvider,
 	options?: MapModelOptions,
 ): ProviderModelDefinition {
-	const model = asObject(record);
-	const id = extractRecordId(model);
-	if (!id)
+	const model = readModelMetadata(record);
+	if (!model.id)
 		throw new Error(
 			`Model discovery failed for ${provider.id}: every model needs a non-empty id`,
 		);
+	return mapModelMetadata(model, provider, options);
+}
 
-	const capabilities = asObject(model?.capabilities);
-	const pricing = options?.pricing;
-	const defaults = options?.defaults;
-
-	const endpointCost = parseEndpointCost(asObject(model?.cost));
-	const cost: ModelCost =
-		endpointCost ?? (pricing ? pricingToCost(pricing) : { ...DEFAULT_COST });
-
-	const endpointInput = explicitInputFromModel(model, capabilities);
-	const input: Array<"text" | "image"> =
-		endpointInput ??
-		pricingToInput(pricing) ??
-		(defaults?.input ? [...defaults.input] : ["text"]);
-
-	const storedThinkingMap = parseExplicitThinkingLevelMap(
-		model?.thinkingLevelMap,
-	);
-	const levels =
-		model?.supported_reasoning_levels ??
-		model?.reasoning_levels ??
-		capabilities?.supported_reasoning_levels;
-	const levelMap = thinkingLevelMapFromLevels(levels);
-	const explicitReasoning = firstBoolean(
-		model?.reasoning,
-		model?.supports_reasoning,
-		capabilities?.reasoning,
-	);
+function mapModelMetadata(
+	model: ModelMetadata,
+	provider: DynamicProvider,
+	options?: MapModelOptions,
+): ProviderModelDefinition {
+	const { id, reasoning: explicitReasoning, thinkingLevelMap: levelMap } = model;
+	const { pricing, defaults } = options ?? {};
 	const pricingThinking = pricingToThinking(pricing);
 
 	let reasoning: boolean;
 	let thinkingLevelMap: ThinkingLevelMap | undefined;
 
-	if (storedThinkingMap) {
+	if (levelMap) {
 		reasoning = explicitReasoning ?? true;
-		thinkingLevelMap = reasoning ? storedThinkingMap : undefined;
-	} else if (levelMap) {
-		reasoning = explicitReasoning ?? reasoningFromLevels(levels) ?? true;
 		thinkingLevelMap = reasoning ? levelMap : undefined;
 	} else if (explicitReasoning !== undefined) {
 		reasoning = explicitReasoning;
@@ -417,48 +458,25 @@ export function mapModelRecord(
 
 	const compat = mergeCompat(
 		mergeCompat(defaults?.compat, provider.compat),
-		asObject(model?.compat),
+		model.compat,
 	);
 
 	const baseModel: ProviderModelDefinition = {
 		id,
-		name:
-			firstString(model?.name, model?.display_name, model?.displayName) ?? id,
+		name: model.name ?? id,
 		api: provider.api,
 		baseUrl: provider.baseUrl,
 		reasoning,
 		...(thinkingLevelMap ? { thinkingLevelMap } : {}),
-		input,
-		cost,
-		contextWindow:
-			positiveNumber(
-				model?.contextWindow,
-				model?.context_window,
-				model?.context_length,
-				model?.max_context_window,
-				model?.max_model_len,
-				capabilities?.contextWindow,
-				capabilities?.context_window,
-				capabilities?.contextLength,
-				capabilities?.context_length,
-				pricing?.max_input_tokens,
-				defaults?.contextWindow,
-			) ?? DEFAULT_CONTEXT_WINDOW,
-		maxTokens:
-			positiveNumber(
-				model?.maxTokens,
-				model?.max_tokens,
-				model?.max_output_tokens,
-				model?.max_completion_tokens,
-				model?.max_output,
-				capabilities?.maxOutput,
-				capabilities?.max_output,
-				capabilities?.maxTokens,
-				capabilities?.max_tokens,
-				pricing?.max_output_tokens,
-				pricing?.max_tokens,
-				defaults?.maxTokens,
-			) ?? DEFAULT_MAX_TOKENS,
+		input: model.input ?? pricingToInput(pricing) ??
+			(defaults?.input ? [...defaults.input] : ["text"]),
+		cost: model.cost ?? (pricing ? pricingToCost(pricing) : { ...DEFAULT_COST }),
+		contextWindow: positiveNumber(
+			model.contextWindow, model.maxContextWindow, pricing?.max_input_tokens, defaults?.contextWindow,
+		) ?? DEFAULT_CONTEXT_WINDOW,
+		maxTokens: positiveNumber(
+			model.maxTokens, pricing?.max_output_tokens, pricing?.max_tokens, defaults?.maxTokens,
+		) ?? DEFAULT_MAX_TOKENS,
 		...(compat ? { compat } : {}),
 	};
 
@@ -472,19 +490,27 @@ export function mapModelRecord(
 			? { ...defaults.thinkingLevelMap }
 			: { ...FORCED_THINKING_LEVELS };
 	}
+	modelSnapshots.set(overridden, { metadata: model, pricing });
 	return overridden;
 }
 
-function storedModels(
-	stored: unknown,
-	provider: DynamicProvider,
-): ProviderModelDefinition[] {
+function storedModelRecords(stored: unknown, provider: DynamicProvider): ModelSnapshot[] {
 	const models = asObject(stored)?.models;
-	return Array.isArray(models)
-		? models
-				.filter((model) => asObject(model)?.provider === provider.id)
-				.map((model) => mapModelRecord(model, provider))
-		: [];
+	if (!Array.isArray(models)) return [];
+	const cached: ModelSnapshot[] = [];
+	for (const value of models) {
+		const model = asObject(value);
+		if (model?.provider !== provider.id) continue;
+		if (model.baseUrl !== undefined && model.baseUrl !== provider.baseUrl) continue;
+		if (model.api !== undefined && model.api !== provider.api) continue;
+		const snapshot = asObject(model.discoverySnapshot);
+		const fields = asObject(snapshot?.metadata);
+		const limits = asObject(model.reportedLimits);
+		// The previous limits-only format cannot distinguish inferred capabilities.
+		const metadata = readModelMetadata({ ...(fields ?? limits ?? model), id: model.id });
+		if (metadata.id) cached.push({ metadata, pricing: asObject(snapshot?.pricing) });
+	}
+	return cached;
 }
 
 export function modelDiscoveryUrl(baseUrl: string): URL {
@@ -522,28 +548,6 @@ function extractModelRecords(payload: unknown): unknown[] | undefined {
 	return undefined;
 }
 
-function hasModelMetadata(record: unknown): boolean {
-	const model = asObject(record);
-	if (!model) return false;
-	return (
-		[
-			"slug",
-			"name",
-			"display_name",
-			"context_window",
-			"context_length",
-			"max_context_window",
-			"max_completion_tokens",
-			"max_output_tokens",
-			"input_modalities",
-			"supportedInputModalities",
-			"supported_reasoning_levels",
-			"reasoning",
-			"supports_reasoning",
-		].some((key) => key in model) || asObject(model.capabilities) !== undefined
-	);
-}
-
 function withTimeoutSignal(
 	timeoutMs: number,
 	signal?: AbortSignal,
@@ -568,72 +572,69 @@ async function discoverModelRecords(
 	discoveryUrl: URL,
 	headers: Record<string, string>,
 	signal: AbortSignal,
-): Promise<unknown[]> {
+	{ include = [], exclude = [] }: ModelFilters,
+): Promise<ModelMetadata[]> {
 	const payload = await fetchCatalog(discoveryUrl, headers, signal);
 	const records = extractModelRecords(payload);
 	if (!records) {
 		throw new Error("Model discovery failed: response has no model list");
 	}
-	if (records.length === 0 || records.some(hasModelMetadata)) return records;
-
-	// CLIProxyAPI exposes its richer Codex catalog behind this query parameter;
-	// ordinary OpenAI-compatible servers generally ignore the extra parameter.
-	let metadataUrl: URL;
-	try {
-		metadataUrl = new URL(discoveryUrl.toString());
-	} catch {
-		return records;
+	const models = records.map(readModelMetadata)
+		.filter(({ id }) => id && shouldIncludeModel(id, include, exclude));
+	if (!models.some((model) => model.contextWindow === undefined || model.maxTokens === undefined)) {
+		return models;
 	}
+
+	// The richer gateway catalog can be partial; /models remains the source of model IDs.
+	const metadataUrl = new URL(discoveryUrl);
 	metadataUrl.searchParams.set("client_version", "pi");
 	try {
-		const metadataPayload = await fetchCatalog(metadataUrl, headers, signal);
-		const metadataRecords = extractModelRecords(metadataPayload);
-		if (metadataRecords && metadataRecords.length > 0) return metadataRecords;
+		const payload = await fetchCatalog(metadataUrl, headers, signal);
+		const byId = new Map<string, ModelMetadata>();
+		for (const record of extractModelRecords(payload) ?? []) {
+			const entry = asObject(record);
+			const id = firstString(entry?.id, entry?.slug);
+			if (id && !byId.has(id)) byId.set(id, readModelMetadata(entry));
+		}
+		return models.map((model) => ({ ...byId.get(model.id), ...model }));
 	} catch {
-		// Keep the standard catalog when the optional metadata request is unsupported.
+		return models;
 	}
-	return records;
 }
 
 function mapAndFilterRecords(
-	records: unknown[],
+	records: ModelMetadata[],
 	provider: DynamicProvider,
-	options: {
+	options: ModelFilters & {
+		cached?: ModelSnapshot[];
 		pricingCatalog?: PricingCatalog;
 		lowerPricingIndex?: Map<string, PricingEntry>;
 		defaults?: DiscoveryDefaults;
 		overrides?: Record<string, ModelOverride>;
-		include?: readonly RegExp[];
-		exclude?: readonly RegExp[];
 	},
 ): ProviderModelDefinition[] {
 	const include = options.include ?? [];
 	const exclude = options.exclude ?? [];
 	const seen = new Set<string>();
+	const cachedById = new Map(options.cached?.map((snapshot) => [snapshot.metadata.id, snapshot]));
 	const definitions: ProviderModelDefinition[] = [];
 
 	for (const record of records) {
-		const id = extractRecordId(record);
+		const { id } = record;
 		if (!id || seen.has(id)) continue;
 		if (!shouldIncludeModel(id, include, exclude)) continue;
 		seen.add(id);
 
-		const pricing = options.pricingCatalog
-			? lookupPricingEntry(
-					options.pricingCatalog,
-					id,
-					options.lowerPricingIndex,
-				)
-			: undefined;
+		const cached = cachedById.get(id);
+		const pricing = (options.pricingCatalog &&
+			lookupPricingEntry(options.pricingCatalog, id, options.lowerPricingIndex)) ?? cached?.pricing;
 		const override =
 			options.overrides && Object.hasOwn(options.overrides, id)
 				? options.overrides[id]
 				: undefined;
 		definitions.push(
-			mapModelRecord(record, provider, {
-				pricing,
-				defaults: options.defaults,
-				override,
+			mapModelMetadata({ ...cached?.metadata, ...record }, provider, {
+				pricing, defaults: options.defaults, override,
 			}),
 		);
 	}
@@ -684,6 +685,7 @@ function toPersistedModels(
 		models: models.map((model) => ({
 			...model,
 			provider: provider.id,
+			discoverySnapshot: modelSnapshots.get(model),
 		})),
 	};
 }
@@ -693,13 +695,19 @@ export async function refreshProvider(
 	context: RefreshContext,
 	options?: RefreshProviderOptions,
 ): Promise<ProviderModelDefinition[]> {
-	const cached = storedModels(context.stored, provider);
+	const cached = storedModelRecords(context.stored, provider);
 	const fallbackModels = options?.fallbackModels ?? [];
+	const mapping = {
+		defaults: options?.config?.defaults,
+		overrides: options?.config?.overrides,
+		include: options?.include,
+		exclude: options?.exclude,
+	};
 	const fallback =
 		options?.persistOnCachePhase && fallbackModels.length > 0
 			? fallbackModels
 			: cached.length > 0
-				? cached
+				? mapAndFilterRecords(cached.map(({ metadata }) => metadata), provider, { ...mapping, cached })
 				: fallbackModels;
 
 	if (!context.allowNetwork) {
@@ -744,6 +752,7 @@ export async function refreshProvider(
 				modelDiscoveryUrl(provider.baseUrl),
 				headers,
 				requestSignal,
+				mapping,
 			),
 			shouldFetchPricing
 				? fetchPricingCatalog({
@@ -761,13 +770,13 @@ export async function refreshProvider(
 			? buildLowerPricingIndex(pricingCatalog)
 			: undefined;
 
+		context.signal.throwIfAborted();
+		const inMemory = fallbackModels.flatMap((model) => modelSnapshots.get(model) ?? []);
 		const definitions = mapAndFilterRecords(records, provider, {
+			...mapping,
+			cached: options?.persistOnCachePhase ? [...cached, ...inMemory] : [...inMemory, ...cached],
 			pricingCatalog,
 			lowerPricingIndex,
-			defaults: options?.config?.defaults,
-			overrides: options?.config?.overrides,
-			include: options?.include,
-			exclude: options?.exclude,
 		});
 
 		if (definitions.length === 0) {
@@ -876,7 +885,7 @@ export default async function openAIModelDiscovery(
 
 	const rawStartupResults = await Promise.all(
 		providers.map(async (provider) => {
-			const cached = storedModels(ownProperty(cache, provider.id), provider);
+			const cached = storedModelRecords(ownProperty(cache, provider.id), provider);
 			const authEntry = ownProperty(authStore, provider.id);
 			if (offline) {
 				return { provider, cached, authEntry, records: undefined };
@@ -890,6 +899,7 @@ export default async function openAIModelDiscovery(
 					modelDiscoveryUrl(provider.baseUrl),
 					headers,
 					AbortSignal.timeout(timeoutMs),
+					{ include, exclude },
 				);
 				return { provider, cached, authEntry, records };
 			} catch (error) {
@@ -910,22 +920,19 @@ export default async function openAIModelDiscovery(
 	const pricingCatalog = await pricingPromise;
 	const lowerPricingIndex = buildLowerPricingIndex(pricingCatalog);
 	const registeredIds: string[] = [];
+	const mapping = { defaults: config.defaults, overrides: config.overrides, include, exclude };
 
 	for (const { provider, cached, authEntry, records } of rawStartupResults) {
-		let discovered: ProviderModelDefinition[] = [];
-		if (records && records.length > 0) {
-			discovered = mapAndFilterRecords(records, provider, {
-				pricingCatalog,
-				lowerPricingIndex,
-				defaults: config.defaults,
-				overrides: config.overrides,
-				include,
-				exclude,
-			});
-		}
-
+		const discovered = mapAndFilterRecords(records ?? [], provider, {
+			...mapping,
+			cached,
+			pricingCatalog,
+			lowerPricingIndex,
+		});
 		const startupSucceeded = discovered.length > 0;
-		const initialModels = startupSucceeded ? discovered : cached;
+		const initialModels = startupSucceeded ? discovered : mapAndFilterRecords(
+			cached.map(({ metadata }) => metadata), provider, { ...mapping, cached },
+		);
 		const hasHeaderOnlyAuth =
 			!provider.apiKey &&
 			!authEntry &&

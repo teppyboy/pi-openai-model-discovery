@@ -465,6 +465,179 @@ test("uses CLIProxyAPI's rich catalog when /v1/models is skeletal", async () => 
 	}
 });
 
+test("enriches a mixed catalog by exact ID without replacing the standard model list", async (t) => {
+	const fetch = t.mock.method(globalThis, "fetch", async (input: URL) =>
+		input.searchParams.has("client_version")
+			? jsonResponse({ models: [
+				{ name: "routed/long", context_window: 900_000 },
+				{ slug: "direct", display_name: "Direct", context_window: 872_000, max_tokens: 32_000 },
+				{
+					slug: "routed/long",
+					context_window: 500_000,
+					max_context_window: 872_000,
+					input_modalities: ["text", "image"],
+					max_tokens: 64_000,
+				},
+				{ slug: "long", context_window: 1_000_000 },
+			] })
+			: jsonResponse({ data: [
+				{ id: "direct", context_length: 272_000 },
+				{
+					id: "routed/long",
+					name: "Long route",
+					max_context_window: 872_000,
+					max_completion_tokens: 8_192,
+				},
+				{ id: "standard-only" },
+			] }),
+	);
+
+	const models = await refreshProvider(dynamicProvider, context());
+	assert.equal(fetch.mock.callCount(), 2);
+	assert.deepEqual(models.map(({ id }) => id), ["direct", "routed/long", "standard-only"]);
+	assert.deepEqual(models.map(({ contextWindow, maxTokens }) => [contextWindow, maxTokens]), [
+		[272_000, 32_000],
+		[500_000, 8_192],
+		[DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS],
+	]);
+	assert.equal(models[1]?.name, "Long route");
+	assert.deepEqual(models[1]?.input, ["text", "image"]);
+});
+
+test("keeps cached metadata for listed models when the rich catalog is unavailable", async (t) => {
+	const previous = mapModelRecord({
+		id: "long",
+		context_window: 1_000_000,
+		max_tokens: 64_000,
+		input: ["text", "image"],
+		supports_reasoning: false,
+	}, dynamicProvider);
+	const stored = { models: [
+		{ ...previous, provider: dynamicProvider.id },
+		{ ...previous, id: "removed", provider: dynamicProvider.id },
+	] } as RefreshContext["stored"];
+	t.mock.method(globalThis, "fetch", async (input: URL) =>
+		input.searchParams.has("client_version")
+			? jsonResponse({}, 503)
+			: jsonResponse({ data: [
+				{ id: "long", max_context_window: 2_000_000, max_output_tokens: 32_000 },
+				{ id: "new" },
+			] }),
+	);
+
+	const publications: Publication[] = [];
+	const models = await refreshProvider(dynamicProvider, context({
+		stored,
+		publish: async (publication) => {
+			publications.push(publication);
+			return true;
+		},
+	}), { pricingCatalog: { long: { max_input_tokens: 200_000 } } });
+	assert.deepEqual(models.map(({ id }) => id), ["long", "new"]);
+	assert.deepEqual(models[0], { ...previous, maxTokens: 32_000 });
+	assert.equal(publications[0]?.persist?.models[0]?.contextWindow, 1_000_000);
+});
+
+test("cached fallbacks do not mask newly available pricing metadata", async (t) => {
+	t.mock.method(globalThis, "fetch", async () => jsonResponse({ data: [{ id: "long" }] }));
+	let stored: RefreshContext["stored"];
+	await refreshProvider(dynamicProvider, context({
+		publish: async ({ persist }) => {
+			stored = persist ?? undefined;
+			return true;
+		},
+	}));
+	assert.equal(stored?.models[0]?.contextWindow, DEFAULT_CONTEXT_WINDOW);
+
+	const reloaded = JSON.parse(JSON.stringify(stored)) as RefreshContext["stored"];
+	const [model] = await refreshProvider(dynamicProvider, context({ stored: reloaded }), {
+		pricingCatalog: { long: {
+			max_input_tokens: 1_000_000, max_output_tokens: 64_000,
+			supports_reasoning: false, supports_vision: true,
+		} },
+	});
+	assert.equal(model?.contextWindow, 1_000_000);
+	assert.equal(model?.maxTokens, 64_000);
+	assert.equal(model?.reasoning, false);
+	assert.deepEqual(model?.input, ["text", "image"]);
+});
+
+test("a fresh context ceiling replaces an older ceiling when neither has a default window", async (t) => {
+	let ceiling = 872_000;
+	t.mock.method(globalThis, "fetch", async () => jsonResponse({ data: [
+		{ id: "long", max_context_window: ceiling, max_output_tokens: 64_000 },
+	] }));
+	let stored: RefreshContext["stored"];
+	await refreshProvider(dynamicProvider, context({
+		publish: async ({ persist }) => {
+			stored = persist ?? undefined;
+			return true;
+		},
+	}));
+	assert.equal(stored?.models[0]?.contextWindow, 872_000);
+	ceiling = 272_000;
+	const [model] = await refreshProvider(dynamicProvider, context({ stored }));
+	assert.equal(model?.contextWindow, 272_000);
+});
+
+test("excluded models do not trigger an optional metadata request", async (t) => {
+	const fetch = t.mock.method(globalThis, "fetch", async () => jsonResponse({ data: [
+		{ id: "chat", context_length: 272_000, max_tokens: 16_000 },
+		{ id: "text-embedding-3-small" },
+	] }));
+	const models = await refreshProvider(dynamicProvider, context(), {
+		exclude: compilePatterns(undefined, DEFAULT_EXCLUDE_PATTERNS),
+	});
+	assert.deepEqual(models.map(({ id }) => id), ["chat"]);
+	assert.equal(fetch.mock.callCount(), 1);
+});
+
+test("restored metadata uses current settings and remains enrichable from memory", async (t) => {
+	const { directory } = await writeConfig(JSON.stringify({ providers: {
+		[dynamicProvider.id]: { baseUrl: dynamicProvider.baseUrl, compat: { maxTokensField: "max_completion_tokens" } },
+	} }));
+	const previousDirectory = process.env.PI_CODING_AGENT_DIR;
+	const previousOffline = process.env.PI_OFFLINE;
+	t.after(async () => {
+		if (previousDirectory === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousDirectory;
+		if (previousOffline === undefined) delete process.env.PI_OFFLINE;
+		else process.env.PI_OFFLINE = previousOffline;
+		clearPricingMemoryCache();
+		await rm(directory, { recursive: true, force: true });
+	});
+	process.env.PI_CODING_AGENT_DIR = directory;
+	process.env.PI_OFFLINE = "1";
+	const pricingUrl = "https://pricing.example.test/restore";
+	t.mock.method(globalThis, "fetch", async (input: URL | string) =>
+		String(input) === pricingUrl
+			? jsonResponse({ long: { max_input_tokens: 500_000, max_output_tokens: 32_000 } })
+			: jsonResponse({ data: [{ id: "long" }] }),
+	);
+	const oldProvider = { ...dynamicProvider, compat: { maxTokensField: "max_tokens" } };
+	await refreshProvider(oldProvider, context({
+		publish: async ({ persist }) => {
+			await writeFile(join(directory, "models-store.json"), JSON.stringify({ [dynamicProvider.id]: persist }));
+			return true;
+		},
+	}), { config: { overrides: { long: { contextWindow: 872_000, maxTokens: 64_000 } } } });
+	await writeFile(join(directory, "pi-openai-model-discovery.json"), JSON.stringify({
+		pricingUrl, defaults: { contextWindow: 250_000, maxTokens: 16_000 },
+	}));
+
+	const { pi, registrations } = createFakePi();
+	await openAIModelDiscovery(pi);
+	const config = registrations[0]?.config;
+	const model = config?.models?.[0];
+	assert.equal(model?.contextWindow, 250_000);
+	assert.equal(model?.maxTokens, 16_000);
+	assert.deepEqual(model?.compat, { maxTokensField: "max_completion_tokens" });
+	assert.ok(config?.refreshModels);
+	const [fresh] = await config.refreshModels(context());
+	assert.equal(fresh?.contextWindow, 500_000);
+	assert.equal(fresh?.maxTokens, 32_000);
+});
+
 test("cached catalog survives startup and failed or empty refresh", async () => {
 	clearPricingMemoryCache();
 	const originalFetch = globalThis.fetch;
@@ -533,6 +706,16 @@ test("cached catalog survives startup and failed or empty refresh", async () => 
 			assert.deepEqual(await refresh(failedContext), fallback);
 		});
 		assert.equal(published, 0);
+
+		globalThis.fetch = async (input) =>
+			String(input) === DEFAULT_PRICING_URL
+				? jsonResponse({})
+				: new URL(String(input)).searchParams.has("client_version")
+					? jsonResponse({}, 503)
+					: jsonResponse({ data: [{ id: "gpt-5.6-luna" }] });
+		const restarted = createFakePi();
+		await openAIModelDiscovery(restarted.pi);
+		assert.equal(restarted.registrations[0]?.config.models?.[0]?.contextWindow, 372_000);
 	} finally {
 		clearPricingMemoryCache();
 		globalThis.fetch = originalFetch;
@@ -1273,7 +1456,7 @@ test("readDynamicProviders filters non-OpenAI apis and providerId scopes discove
 		globalThis.fetch = async (input) => {
 			requestedUrls.push(String(input));
 			return jsonResponse({
-				data: [{ id: "gpt-5.4", context_length: 200_000 }],
+				data: [{ id: "gpt-5.4", context_length: 200_000, max_completion_tokens: 16_384 }],
 			});
 		};
 
@@ -2114,6 +2297,7 @@ test("persisted models preserve reasoning: false, custom thinkingLevelMap, cost.
 				allowNetwork: false,
 				stored: reloadedStore["local-server"],
 			}),
+			{ config },
 		);
 		assert.deepEqual(fromRefresh, discovered);
 
